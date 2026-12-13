@@ -56,3 +56,13 @@ jobs:
         with:
           name: Y4Pipe-ipa
           path: Y4Pipe.ipa
+
+      - name: Publier la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+          gh release create latest Y4Pipe.ipa -R "$GITHUB_REPOSITORY" --title "Y4Pipe (dernier build)" --notes "IPA non signée : à installer avec AltStore ou SideStore."
+
+permissions:
+  contents: write
