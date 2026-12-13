@@ -1,0 +1,948 @@
+=== FILE: project.yml ===
+name: Y4Pipe
+options:
+  bundleIdPrefix: com.yann4wrld
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  YouTubeKit:
+    url: https://github.com/alexeichhorn/YouTubeKit.git
+    from: "0.4.8"
+targets:
+  Y4Pipe:
+    type: application
+    platform: iOS
+    sources:
+      - Y4Pipe
+    dependencies:
+      - package: YouTubeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yann4wrld.y4pipe
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+    info:
+      path: Y4Pipe/Info.plist
+      properties:
+        CFBundleDisplayName: Y4Pipe
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+=== FILE: Y4Pipe/App/Y4PipeApp.swift ===
+import SwiftUI
+import AVFoundation
+
+@main
+struct Y4PipeApp: App {
+    init() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setActive(true)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .tint(.red)
+        }
+    }
+}
+
+struct ContentView: View {
+    var body: some View {
+        TabView {
+            SearchView()
+                .tabItem { Label("Recherche", systemImage: "magnifyingglass") }
+            DownloadsView()
+                .tabItem { Label("Téléchargements", systemImage: "arrow.down.circle") }
+            SettingsView()
+                .tabItem { Label("Réglages", systemImage: "gearshape") }
+        }
+    }
+}
+=== FILE: Y4Pipe/Models/Video.swift ===
+import Foundation
+
+struct Video: Identifiable, Hashable, Codable {
+    let id: String
+    let title: String
+    let channel: String
+    let duration: String?
+    let views: String?
+
+    var thumbnailURL: URL? {
+        URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+    }
+}
+=== FILE: Y4Pipe/Services/DownloadManager.swift ===
+import Foundation
+
+enum DownloadKind: String, CaseIterable {
+    case video, videoHD, audio
+
+    var label: String {
+        switch self {
+        case .video: return "Vidéo"
+        case .videoHD: return "Vidéo HD"
+        case .audio: return "Audio"
+        }
+    }
+}
+
+struct DownloadItem: Identifiable {
+    let id = UUID()
+    let title: String
+    var progress: Double = 0
+    var status: String = "Préparation…"
+    var failed = false
+}
+
+@MainActor
+final class DownloadManager: ObservableObject {
+    static let shared = DownloadManager()
+
+    @Published var active: [DownloadItem] = []
+    @Published var files: [URL] = []
+
+    /// Dossier Documents : visible dans l'app Fichiers > Sur mon iPad > Y4Pipe.
+    let folder: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+
+    init() { refresh() }
+
+    func refresh() {
+        let keys: [URLResourceKey] = [.contentModificationDateKey]
+        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)) ?? []
+        files = urls
+            .filter { ["mp4", "m4a"].contains($0.pathExtension.lowercased()) }
+            .sorted {
+                let a = (try? $0.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
+                let b = (try? $1.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
+                return a > b
+            }
+    }
+
+    func delete(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        refresh()
+    }
+
+    func clearFinished() {
+        active.removeAll { $0.failed || $0.progress >= 1 }
+    }
+
+    func start(_ video: Video, kind: DownloadKind) {
+        let item = DownloadItem(title: "\(video.title) · \(kind.label)")
+        active.insert(item, at: 0)
+        let itemID = item.id
+        let base = Self.sanitize(video.title)
+
+        Task {
+            do {
+                let streams = try await StreamService.streams(for: video.id)
+                switch kind {
+                case .audio:
+                    guard let audio = StreamService.bestAudio(streams) else { throw StreamError.noStream }
+                    let dest = folder.appendingPathComponent(base + ".m4a")
+                    try await ChunkedDownloader.download(audio.url, to: dest) { p in
+                        Task { @MainActor in self.update(itemID, progress: p, status: "Téléchargement…") }
+                    }
+
+                case .video:
+                    guard let muxed = StreamService.bestMuxed(streams) else { throw StreamError.noStream }
+                    let dest = folder.appendingPathComponent(base + ".mp4")
+                    try await ChunkedDownloader.download(muxed.url, to: dest) { p in
+                        Task { @MainActor in self.update(itemID, progress: p, status: "Téléchargement…") }
+                    }
+
+                case .videoHD:
+                    guard let videoStream = StreamService.bestVideoOnly(streams),
+                          let audioStream = StreamService.bestAudio(streams) else { throw StreamError.noStream }
+                    let tmp = FileManager.default.temporaryDirectory
+                    let videoTmp = tmp.appendingPathComponent(UUID().uuidString + ".mp4")
+                    let audioTmp = tmp.appendingPathComponent(UUID().uuidString + ".m4a")
+                    defer {
+                        try? FileManager.default.removeItem(at: videoTmp)
+                        try? FileManager.default.removeItem(at: audioTmp)
+                    }
+                    try await ChunkedDownloader.download(videoStream.url, to: videoTmp) { p in
+                        Task { @MainActor in self.update(itemID, progress: p * 0.8, status: "Vidéo…") }
+                    }
+                    try await ChunkedDownloader.download(audioStream.url, to: audioTmp) { p in
+                        Task { @MainActor in self.update(itemID, progress: 0.8 + p * 0.15, status: "Audio…") }
+                    }
+                    update(itemID, progress: 0.95, status: "Fusion…")
+                    try await StreamService.merge(
+                        video: videoTmp,
+                        audio: audioTmp,
+                        to: folder.appendingPathComponent(base + " (HD).mp4")
+                    )
+                }
+                update(itemID, progress: 1, status: "Terminé ✓")
+                refresh()
+            } catch {
+                update(itemID, status: "Échec : \(error.localizedDescription)", failed: true)
+            }
+        }
+    }
+
+    private func update(_ id: UUID, progress: Double? = nil, status: String, failed: Bool = false) {
+        guard let index = active.firstIndex(where: { $0.id == id }) else { return }
+        if let progress { active[index].progress = progress }
+        active[index].status = status
+        active[index].failed = failed
+    }
+
+    private static func sanitize(_ name: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let cleaned = name.components(separatedBy: forbidden).joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(80))
+    }
+}
+
+/// Téléchargement par morceaux de 10 Mo (évite le bridage de YouTube sur les gros fichiers).
+enum ChunkedDownloader {
+    static let chunkSize: Int64 = 10 * 1024 * 1024
+
+    static func download(_ url: URL, to destination: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+        fm.createFile(atPath: destination.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: destination)
+        defer { try? handle.close() }
+
+        var offset: Int64 = 0
+        var total: Int64?
+
+        while true {
+            try Task.checkCancellation()
+            var request = URLRequest(url: url)
+            request.setValue("bytes=\(offset)-\(offset + chunkSize - 1)", forHTTPHeaderField: "Range")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            if http.statusCode == 416 { break }
+            guard http.statusCode == 206 || http.statusCode == 200 else { throw URLError(.badServerResponse) }
+
+            if total == nil,
+               let range = http.value(forHTTPHeaderField: "Content-Range"),
+               let last = range.split(separator: "/").last {
+                total = Int64(last)
+            }
+
+            try handle.write(contentsOf: data)
+            offset += Int64(data.count)
+            if let total, total > 0 { progress(min(1, Double(offset) / Double(total))) }
+
+            let reachedEnd = total.map { offset >= $0 } ?? false
+            if http.statusCode == 200 || data.isEmpty || Int64(data.count) < chunkSize || reachedEnd { break }
+        }
+        progress(1)
+    }
+}
+=== FILE: Y4Pipe/Services/PlayerModel.swift ===
+import AVFoundation
+import MediaPlayer
+import UIKit
+
+/// Lecteur partagé : continue en arrière-plan et alimente l'écran verrouillé / Centre de contrôle.
+final class PlayerModel: ObservableObject {
+    static let shared = PlayerModel()
+
+    let player = AVPlayer()
+    @Published var currentID: String?
+    @Published var isLoading = false
+    @Published var errorMessage: String?
+
+    private var nowPlayingTitle = ""
+    private var nowPlayingArtist = ""
+    private var artwork: MPMediaItemArtwork?
+    private var timeObserver: Any?
+
+    init() {
+        setupRemoteCommands()
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 5, preferredTimescale: 1),
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateNowPlaying()
+        }
+    }
+
+    @MainActor
+    func play(_ video: Video, preferHD: Bool) async {
+        currentID = video.id
+        isLoading = true
+        errorMessage = nil
+        player.pause()
+        do {
+            let item = try await StreamService.playerItem(for: video.id, preferHD: preferHD)
+            guard currentID == video.id else { return }
+            player.replaceCurrentItem(with: item)
+            player.play()
+            nowPlayingTitle = video.title
+            nowPlayingArtist = video.channel
+            loadArtwork(video.thumbnailURL)
+            updateNowPlaying()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    @MainActor
+    func playLocal(_ url: URL) {
+        currentID = url.path
+        errorMessage = nil
+        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        player.play()
+        nowPlayingTitle = url.deletingPathExtension().lastPathComponent
+        nowPlayingArtist = "Y4Pipe"
+        artwork = nil
+        updateNowPlaying()
+    }
+
+    private func loadArtwork(_ url: URL?) {
+        guard let url else { return }
+        Task { @MainActor in
+            guard let (data, _) = try? await URLSession.shared.data(from: url),
+                  let image = UIImage(data: data) else { return }
+            artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            updateNowPlaying()
+        }
+    }
+
+    private func updateNowPlaying() {
+        guard player.currentItem != nil else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: nowPlayingTitle,
+            MPMediaItemPropertyArtist: nowPlayingArtist,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: player.currentTime().seconds,
+            MPNowPlayingInfoPropertyPlaybackRate: player.rate
+        ]
+        if let duration = player.currentItem?.duration.seconds, duration.isFinite {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func setupRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            self?.player.play(); return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            self?.player.pause(); return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let player = self?.player else { return .commandFailed }
+            if player.rate == 0 { player.play() } else { player.pause() }
+            return .success
+        }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.addTarget { [weak self] _ in
+            self?.seek(by: 15); return .success
+        }
+        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            self?.seek(by: -15); return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            self?.player.seek(to: CMTime(seconds: event.positionTime, preferredTimescale: 600))
+            return .success
+        }
+    }
+
+    private func seek(by seconds: Double) {
+        let target = player.currentTime().seconds + seconds
+        player.seek(to: CMTime(seconds: max(0, target), preferredTimescale: 600))
+    }
+}
+=== FILE: Y4Pipe/Services/SearchService.swift ===
+import Foundation
+
+enum SearchError: LocalizedError {
+    case badResponse
+    var errorDescription: String? { "Réponse YouTube invalide. Réessaie dans un instant." }
+}
+
+/// Recherche via l'API interne de YouTube (InnerTube), sans clé ni compte.
+struct SearchService {
+    static let shared = SearchService()
+
+    private let endpoint = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false")!
+
+    func search(_ query: String, continuation: String? = nil) async throws -> (videos: [Video], continuation: String?) {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+
+        var body: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241201.01.00",
+                    "hl": "fr",
+                    "gl": "FR"
+                ]
+            ]
+        ]
+        if let continuation {
+            body["continuation"] = continuation
+        } else {
+            body["query"] = query
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SearchError.badResponse
+        }
+
+        var videos: [Video] = []
+        var token: String?
+        walk(json, videos: &videos, continuation: &token)
+
+        var seen = Set<String>()
+        videos = videos.filter { seen.insert($0.id).inserted }
+        return (videos, token)
+    }
+
+    // Parcourt tout le JSON et récupère chaque "videoRenderer" (robuste aux changements de structure).
+    private func walk(_ node: Any, videos: inout [Video], continuation: inout String?) {
+        if let dict = node as? [String: Any] {
+            if let renderer = dict["videoRenderer"] as? [String: Any] {
+                if let video = parse(renderer) { videos.append(video) }
+                return
+            }
+            if let command = dict["continuationCommand"] as? [String: Any],
+               let token = command["token"] as? String {
+                continuation = token
+            }
+            for value in dict.values {
+                walk(value, videos: &videos, continuation: &continuation)
+            }
+        } else if let array = node as? [Any] {
+            for value in array {
+                walk(value, videos: &videos, continuation: &continuation)
+            }
+        }
+    }
+
+    private func parse(_ r: [String: Any]) -> Video? {
+        guard let id = r["videoId"] as? String, let title = text(r["title"]) else { return nil }
+        return Video(
+            id: id,
+            title: title,
+            channel: text(r["ownerText"]) ?? text(r["longBylineText"]) ?? "",
+            duration: text(r["lengthText"]),
+            views: text(r["shortViewCountText"]) ?? text(r["viewCountText"])
+        )
+    }
+
+    private func text(_ any: Any?) -> String? {
+        guard let dict = any as? [String: Any] else { return nil }
+        if let simple = dict["simpleText"] as? String { return simple }
+        if let runs = dict["runs"] as? [[String: Any]] {
+            let joined = runs.compactMap { $0["text"] as? String }.joined()
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
+    }
+}
+=== FILE: Y4Pipe/Services/StreamService.swift ===
+import AVFoundation
+import YouTubeKit
+
+enum StreamError: LocalizedError {
+    case noStream
+    case exportFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .noStream: return "Aucun flux lisible trouvé pour cette vidéo."
+        case .exportFailed: return "La fusion vidéo + audio a échoué."
+        }
+    }
+}
+
+/// Extraction des flux directs (sans pub) avec YouTubeKit.
+enum StreamService {
+    static func streams(for id: String) async throws -> [YouTubeKit.Stream] {
+        try await YouTube(videoID: id, methods: [.local, .remote]).streams
+    }
+
+    /// Flux vidéo+audio combiné (souvent 360p, mais très fiable).
+    static func bestMuxed(_ streams: [YouTubeKit.Stream]) -> YouTubeKit.Stream? {
+        streams
+            .filterVideoAndAudio()
+            .filter { $0.isNativelyPlayable }
+            .highestResolutionStream()
+    }
+
+    /// Meilleur flux vidéo seul en MP4 lisible par l'iPad.
+    static func bestVideoOnly(_ streams: [YouTubeKit.Stream]) -> YouTubeKit.Stream? {
+        streams
+            .filterVideoOnly()
+            .filter { $0.isNativelyPlayable && $0.fileExtension == .mp4 }
+            .highestResolutionStream()
+    }
+
+    /// Meilleur flux audio seul en M4A.
+    static func bestAudio(_ streams: [YouTubeKit.Stream]) -> YouTubeKit.Stream? {
+        streams
+            .filterAudioOnly()
+            .filter { $0.fileExtension == .m4a }
+            .highestAudioBitrateStream()
+    }
+
+    static func playerItem(for id: String, preferHD: Bool) async throws -> AVPlayerItem {
+        let all = try await streams(for: id)
+
+        if preferHD, let video = bestVideoOnly(all), let audio = bestAudio(all) {
+            if let composition = try? await compose(
+                video: AVURLAsset(url: video.url),
+                audio: AVURLAsset(url: audio.url)
+            ) {
+                return AVPlayerItem(asset: composition)
+            }
+        }
+
+        guard let muxed = bestMuxed(all) else { throw StreamError.noStream }
+        return AVPlayerItem(url: muxed.url)
+    }
+
+    /// Assemble une piste vidéo et une piste audio dans une seule composition.
+    static func compose(video: AVAsset, audio: AVAsset) async throws -> AVMutableComposition {
+        guard let videoTrack = try await video.loadTracks(withMediaType: .video).first,
+              let audioTrack = try await audio.loadTracks(withMediaType: .audio).first else {
+            throw StreamError.noStream
+        }
+        let videoDuration = try await video.load(.duration)
+        let audioDuration = try await audio.load(.duration)
+        let range = CMTimeRange(start: .zero, duration: CMTimeMinimum(videoDuration, audioDuration))
+
+        let composition = AVMutableComposition()
+        let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        try compVideo?.insertTimeRange(range, of: videoTrack, at: .zero)
+        compVideo?.preferredTransform = try await videoTrack.load(.preferredTransform)
+
+        let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        try compAudio?.insertTimeRange(range, of: audioTrack, at: .zero)
+        return composition
+    }
+
+    /// Fusionne deux fichiers locaux en un MP4 (sans réencodage).
+    static func merge(video: URL, audio: URL, to destination: URL) async throws {
+        let composition = try await compose(video: AVURLAsset(url: video), audio: AVURLAsset(url: audio))
+        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw StreamError.exportFailed
+        }
+        try? FileManager.default.removeItem(at: destination)
+        export.outputURL = destination
+        export.outputFileType = .mp4
+        await export.export()
+        guard export.status == .completed else { throw export.error ?? StreamError.exportFailed }
+    }
+}
+=== FILE: Y4Pipe/Views/DownloadsView.swift ===
+import SwiftUI
+
+struct DownloadsView: View {
+    @ObservedObject private var downloads = DownloadManager.shared
+    @ObservedObject private var model = PlayerModel.shared
+    @State private var playing: URL?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !downloads.active.isEmpty {
+                    Section {
+                        ForEach(downloads.active) { item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(item.title).font(.subheadline).lineLimit(1)
+                                ProgressView(value: item.progress)
+                                    .tint(item.failed ? .red : .accentColor)
+                                Text(item.status)
+                                    .font(.caption)
+                                    .foregroundStyle(item.failed ? .red : .secondary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    } header: {
+                        HStack {
+                            Text("En cours")
+                            Spacer()
+                            Button("Nettoyer") { downloads.clearFinished() }
+                                .font(.caption)
+                        }
+                    }
+                }
+
+                Section("Fichiers") {
+                    if downloads.files.isEmpty {
+                        Text("Aucun fichier pour l'instant.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(downloads.files, id: \.self) { url in
+                        Button {
+                            model.playLocal(url)
+                            playing = url
+                        } label: {
+                            HStack {
+                                Image(systemName: url.pathExtension == "m4a" ? "music.note" : "film")
+                                    .foregroundStyle(.red)
+                                    .frame(width: 28)
+                                Text(url.deletingPathExtension().lastPathComponent)
+                                    .lineLimit(2)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                ShareLink(item: url) {
+                                    Image(systemName: "square.and.arrow.up")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        offsets.map { downloads.files[$0] }.forEach(downloads.delete)
+                    }
+                }
+            }
+            .navigationTitle("Téléchargements")
+            .refreshable { downloads.refresh() }
+            .onAppear { downloads.refresh() }
+            .sheet(item: $playing) { url in
+                NavigationStack {
+                    PlayerContainer(player: model.player)
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle(url.deletingPathExtension().lastPathComponent)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Fermer") { playing = nil }
+                            }
+                        }
+                }
+            }
+        }
+    }
+}
+
+extension URL: Identifiable {
+    public var id: String { absoluteString }
+}
+=== FILE: Y4Pipe/Views/PlayerContainer.swift ===
+import SwiftUI
+import AVKit
+
+/// Lecteur natif iOS avec Picture-in-Picture et lecture audio en arrière-plan.
+struct PlayerContainer: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeCoordinator() -> Coordinator { Coordinator(player: player) }
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.allowsPictureInPicturePlayback = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.updatesNowPlayingInfoCenter = false
+        controller.delegate = context.coordinator
+        context.coordinator.controller = controller
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        let player: AVPlayer
+        weak var controller: AVPlayerViewController?
+        private var isPiPActive = false
+
+        init(player: AVPlayer) {
+            self.player = player
+            super.init()
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(didEnterBackground),
+                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+            center.addObserver(self, selector: #selector(willEnterForeground),
+                               name: UIApplication.willEnterForegroundNotification, object: nil)
+        }
+
+        // En arrière-plan sans PiP, on détache le lecteur de l'écran pour que le son continue.
+        @objc private func didEnterBackground() {
+            if !isPiPActive { controller?.player = nil }
+        }
+
+        @objc private func willEnterForeground() {
+            controller?.player = player
+        }
+
+        func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isPiPActive = true
+        }
+
+        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isPiPActive = false
+        }
+    }
+}
+=== FILE: Y4Pipe/Views/SearchView.swift ===
+import SwiftUI
+
+struct SearchView: View {
+    @State private var query = ""
+    @State private var results: [Video] = []
+    @State private var continuation: String?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    private let columns = [GridItem(.adaptive(minimum: 280), spacing: 16)]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 20) {
+                    ForEach(results) { video in
+                        NavigationLink(value: video) {
+                            VideoCard(video: video)
+                        }
+                        .buttonStyle(.plain)
+                        .onAppear {
+                            if video.id == results.last?.id { Task { await loadMore() } }
+                        }
+                    }
+                }
+                .padding()
+
+                if isLoading {
+                    ProgressView().padding()
+                }
+            }
+            .overlay {
+                if results.isEmpty && !isLoading {
+                    VStack(spacing: 12) {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .font(.system(size: 48))
+                            .foregroundStyle(.secondary)
+                        Text(errorMessage ?? "Cherche une vidéo, sans pub ni compte.")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding()
+                }
+            }
+            .navigationTitle("Y4Pipe")
+            .searchable(text: $query, prompt: "Rechercher sur YouTube")
+            .onSubmit(of: .search) { Task { await search() } }
+            .navigationDestination(for: Video.self) { video in
+                VideoDetailView(video: video)
+            }
+        }
+    }
+
+    private func search() async {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        isLoading = true
+        errorMessage = nil
+        results = []
+        do {
+            let page = try await SearchService.shared.search(trimmed)
+            results = page.videos
+            continuation = page.continuation
+            if results.isEmpty { errorMessage = "Aucun résultat." }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private func loadMore() async {
+        guard let token = continuation, !isLoading else { return }
+        isLoading = true
+        if let page = try? await SearchService.shared.search(query, continuation: token) {
+            let known = Set(results.map(\.id))
+            results += page.videos.filter { !known.contains($0.id) }
+            continuation = page.continuation
+        } else {
+            continuation = nil
+        }
+        isLoading = false
+    }
+}
+
+struct VideoCard: View {
+    let video: Video
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .bottomTrailing) {
+                AsyncImage(url: video.thumbnailURL) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Rectangle().fill(.quaternary)
+                }
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipped()
+
+                if let duration = video.duration {
+                    Text(duration)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(.white)
+                        .padding(6)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            Text(video.title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(2)
+
+            Text([video.channel, video.views].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+=== FILE: Y4Pipe/Views/SettingsView.swift ===
+import SwiftUI
+
+struct SettingsView: View {
+    @AppStorage("preferHD") private var preferHD = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Lecture HD (expérimental)", isOn: $preferHD)
+                } header: {
+                    Text("Lecture")
+                } footer: {
+                    Text("Lit la vidéo HD et l'audio séparément puis les assemble. Le chargement peut être plus lent. Si ça échoue, l'app repasse automatiquement en qualité standard.")
+                }
+
+                Section {
+                    Label("Lecture sans pub", systemImage: "checkmark.seal")
+                    Label("Picture-in-Picture et son en arrière-plan", systemImage: "pip")
+                    Label("Fichiers visibles dans l'app Fichiers > Sur mon iPad > Y4Pipe", systemImage: "folder")
+                } header: {
+                    Text("À propos")
+                } footer: {
+                    Text("Y4Pipe 1.0 · par Yann4Wrld")
+                }
+            }
+            .navigationTitle("Réglages")
+        }
+    }
+}
+=== FILE: Y4Pipe/Views/VideoDetailView.swift ===
+import SwiftUI
+
+struct VideoDetailView: View {
+    let video: Video
+
+    @ObservedObject private var model = PlayerModel.shared
+    @ObservedObject private var downloads = DownloadManager.shared
+    @AppStorage("preferHD") private var preferHD = false
+    @State private var showStarted = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                ZStack {
+                    Color.black
+                    PlayerContainer(player: model.player)
+                    if model.isLoading {
+                        ProgressView().tint(.white).controlSize(.large)
+                    }
+                }
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                if let error = model.errorMessage, model.currentID == video.id {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red)
+                        .font(.callout)
+                    Button("Réessayer") {
+                        Task { await model.play(video, preferHD: preferHD) }
+                    }
+                }
+
+                Text(video.title)
+                    .font(.title3.bold())
+
+                Text([video.channel, video.views].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                    .foregroundStyle(.secondary)
+
+                Menu {
+                    Button {
+                        startDownload(.video)
+                    } label: {
+                        Label("Vidéo (qualité standard, rapide)", systemImage: "film")
+                    }
+                    Button {
+                        startDownload(.videoHD)
+                    } label: {
+                        Label("Vidéo HD (vidéo + audio fusionnés)", systemImage: "sparkles.tv")
+                    }
+                    Button {
+                        startDownload(.audio)
+                    } label: {
+                        Label("Audio seulement (m4a)", systemImage: "music.note")
+                    }
+                } label: {
+                    Label("Télécharger", systemImage: "arrow.down.circle.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(.red, in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.white)
+                }
+            }
+            .padding()
+            .frame(maxWidth: 1000)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: video.id) {
+            if model.currentID != video.id {
+                await model.play(video, preferHD: preferHD)
+            }
+        }
+        .alert("Téléchargement lancé", isPresented: $showStarted) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Suis la progression dans l'onglet Téléchargements.")
+        }
+    }
+
+    private func startDownload(_ kind: DownloadKind) {
+        downloads.start(video, kind: kind)
+        showStarted = true
+    }
+}
